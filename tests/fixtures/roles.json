@@ -1,0 +1,11 @@
+{
+  "researcher": {
+    "keywords": ["dataset", "analyze", "query"]
+  },
+  "coder": {
+    "keywords": ["code", "function", "test"]
+  },
+  "reviewer": {
+    "keywords": ["code", "structure"]
+  }
+}

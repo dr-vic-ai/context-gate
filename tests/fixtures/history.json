@@ -1,0 +1,7 @@
+{
+  "messages": [
+    {"role": "researcher", "content": "analyze the dataset"},
+    {"role": "coder", "content": "write a function for the dataset loader"},
+    {"role": "coder", "content": "deploy the server"}
+  ]
+}
