@@ -1,115 +1,89 @@
 # context-gate
 
-`context-gate` is a small, offline Python package that filters multi-agent conversation history by role using plain keyword matching. It reads a `roles.json` file that maps role names to keyword lists, reads a `history.json` file of `{"role", "content"}` messages, and keeps only the messages whose content contains a whole-word keyword from that message's own role. There are no model calls, no embeddings, no network access and no compression — the whole pipeline is lexical, JSON-driven and exposed both as a `context-gate` CLI (`filter`, `validate`, `stats`) and as a Python API with duck-typed LangGraph and AutoGen adapters.
+`context-gate` is a small, offline, JSON-configured context gate for multi-agent workflows. It reads a roles file that maps each agent role to a list of keywords, reads a conversation history of `{"role", "content"}` messages, and keeps only the messages whose content contains one of the keywords configured for that message's role. Matching is strictly lexical — whole-word, case-insensitive regular expressions — with no model calls, embeddings, token counting, compression or network access. It ships a CLI (`filter`, `validate`, `stats`), a small Python API, and duck-typed adapters for LangGraph state graphs and AutoGen agent loops.
 
 ## How it works
 
 ```mermaid
 flowchart TD
-    R["roles.json"] --> LJ["config.load_json"]
-    LJ --> VR["config.validate_roles"]
-    VR -->|"violations"| VE["print each violation, exit 1"]
-    VR -->|"no violations"| CMD{"subcommand"}
-    H["history.json"] --> LH["config.load_history"]
-    LH --> CMD
-    CMD -->|"validate"| OK["print 'Valid configuration', exit 0"]
-    CMD -->|"filter"| FH["gate.filter_history"]
-    FH --> FM["gate.filter_messages, message by message"]
-    FM --> RW{"role present in roles.json?"}
-    RW -->|"no"| DROP["drop message"]
-    RW -->|"yes"| MK["gate.matched_keywords, whole-word search"]
-    MK -->|"no hit"| DROP
-    MK -->|"hit"| KEEP["keep {role, content}"]
-    KEEP --> OUT["write filtered.json, indent 2"]
-    DROP --> OUT
-    CMD -->|"stats"| CS["gate.compute_stats"]
-    OUT --> CS
-    CS --> STDOUT["print matched / filtered / reduction / per-role keywords"]
-    FM -.-> AD["adapters: LangGraphContextGate, AutoGenContextGate"]
+    A["roles.json"] --> B["load_json + validate_roles"]
+    B -- "schema errors" --> E["print each error, exit 1"]
+    B -- "ok" --> C["load_roles: role to keyword list"]
+    H["history.json"] --> D["load_history + validate_history"]
+    D -- "schema errors" --> E
+    C --> F["filter_messages"]
+    D --> F
+    F --> G{"role present in roles.json?"}
+    G -- "no" --> X["drop message"]
+    G -- "yes" --> I{"whole-word, case-insensitive keyword hit in content?"}
+    I -- "no" --> X
+    I -- "yes" --> K["keep role and content"]
+    K --> J["write filtered.json"]
+    J --> S["stats: compare input and output message counts"]
 ```
 
-| Module | What it does |
+Each keyword is compiled once into a cached `\b<escaped keyword>\b` pattern with `re.IGNORECASE`, so `dataset` matches `Dataset` but not `databases`. A message survives only if its role is declared in the config and at least one of that role's keywords occurs as a whole word in its content; everything else — including messages from unknown roles, empty content, and messages whose `role` or `content` is not a string — is dropped without a warning.
+
+| Path | What it does |
 | --- | --- |
-| `src/context_gate/__init__.py` | Re-exports the public API (`load_roles`, `load_history`, `validate_roles`, `validate_history`, `filter_history`, `filter_messages`, `matched_keywords`, `message_matches`, `compute_stats`, `ConfigError`) and defines `__version__`. |
-| `src/context_gate/config.py` | Reads and parses JSON, raising `ConfigError` on missing files or bad JSON; `validate_roles` collects schema violations for a roles document; `normalize_roles` turns a valid document into `{role: [keywords]}`; `validate_history` checks the `{"messages": [...]}` shape. |
-| `src/context_gate/gate.py` | Core filtering. `_keyword_pattern` compiles and caches `\b<keyword>\b` patterns; `matched_keywords` returns the keywords found in a string; `filter_messages` / `filter_history` keep matching messages; `compute_stats` compares an input and an output history. |
-| `src/context_gate/cli.py` | `argparse` CLI with `filter`, `validate` and `stats` subcommands, JSON output writing, and `ConfigError` handling that prints the message and returns exit code 1. |
-| `src/context_gate/adapters/langgraph.py` | `gate_state(state, roles)` returns a copy of a state dict with `messages` replaced by the filtered list; `LangGraphContextGate` wraps it as a callable node (`__call__`, `from_file`, `as_node`). |
-| `src/context_gate/adapters/autogen.py` | `AutoGenContextGate` offers `filter_messages`, `should_forward` and `wrap`; `wrap` returns a `GatedAgentProxy` whose `run` filters the message list before delegating, and which forwards any other attribute to the wrapped agent. |
-| `tests/fixtures/roles.json`, `tests/fixtures/history.json` | Sample role definitions and a three-message history used by the test suite. |
+| `src/context_gate/config.py` | `load_json`, `load_history`, `load_roles`, `normalize_roles`, `validate_roles`, `validate_history`, and `ConfigError` for unreadable/invalid JSON and schema violations |
+| `src/context_gate/gate.py` | Core filtering: `_keyword_pattern` regex cache, `matched_keywords`, `message_matches`, `filter_messages`, `filter_history`, `compute_stats` |
+| `src/context_gate/cli.py` | `build_parser` / `main` with the `filter`, `validate` and `stats` subcommands; maps `ConfigError` to exit code 1 |
+| `src/context_gate/adapters/langgraph.py` | `LangGraphContextGate` (callable node, `from_file`, `as_node`) and `gate_state`, which copies a state dict and replaces its `messages` list |
+| `src/context_gate/adapters/autogen.py` | `AutoGenContextGate` (`filter_messages`, `should_forward`, `wrap`) and `GatedAgentProxy`, which filters a message list before delegating `run` and forwards other attributes |
+| `src/context_gate/__init__.py` | Re-exports the public API and `__version__` |
+| `tests/` | `test_gate.py` (spec cases 1–8), `test_case_insensitivity.py`, `test_adapters.py`, plus `fixtures/roles.json` and `fixtures/history.json` |
 
 ## Usage
 
 ```bash
-# Apply role-based lexical filters and write the result
-context-gate filter --config roles.json --input history.json --output filtered.json
-
-# Check a roles file against the schema constraints
+context-gate filter   --config roles.json --input history.json --output filtered.json
 context-gate validate --config roles.json
-
-# Compare an input history with a filtered output and print reduction metrics
-context-gate stats --config roles.json --input history.json --output filtered.json
+context-gate stats    --config roles.json --input history.json --output filtered.json
 ```
 
-The same functionality is available from Python:
+`filter` writes the surviving messages to `--output` and prints `filtered: <kept>/<total> messages -> <path>`. `validate` prints `Valid configuration` and exits `0`, or prints one line per schema violation and exits `1`. `stats` re-reads both files and prints matched/filtered counts, input and output message counts, a reduction percentage, and per-role keyword hit counts.
+
+| Command | Option | Required | Description |
+| --- | --- | --- | --- |
+| `filter` | `--config` | yes | Path to the roles JSON file; validated before filtering |
+| `filter` | `--input` | yes | Path to the history JSON file |
+| `filter` | `--output` | yes | Path written with the filtered history (pretty-printed JSON) |
+| `validate` | `--config` | yes | Path to the roles JSON file to check against the schema |
+| `stats` | `--config` | yes | Path to the roles JSON file, used to recompute keyword hits |
+| `stats` | `--input` | yes | Path to the original history JSON file |
+| `stats` | `--output` | yes | Path to the filtered history JSON file to compare against |
+
+The same logic is available from Python:
 
 ```python
 from context_gate import filter_history, load_roles
 from context_gate.adapters import LangGraphContextGate, AutoGenContextGate
 
 roles = load_roles("roles.json")
-filtered = filter_history({"messages": [{"role": "coder", "content": "write a function"}]}, roles)
+filter_history({"messages": [{"role": "coder", "content": "write a function"}]}, roles)
 
 graph.add_node("context_gate", LangGraphContextGate(roles))   # gate(state) -> state copy
 AutoGenContextGate(roles).wrap(my_agent).run(messages)        # filters, then delegates
 ```
 
-| Command | Option | Required | Meaning |
-| --- | --- | --- | --- |
-| `filter` | `--config` | yes | Path to the roles file (`{role: {"keywords": [...]}}`). |
-| `filter` | `--input` | yes | Path to the history file (`{"messages": [{"role", "content"}]}`). |
-| `filter` | `--output` | yes | Path written with the surviving messages, JSON with indent 2 and a trailing newline. |
-| `validate` | `--config` | yes | Path to the roles file; prints `Valid configuration` and exits 0, or prints each violation and exits 1. |
-| `stats` | `--config` | yes | Roles file used to recompute keyword hits per role. |
-| `stats` | `--input` | yes | The original, unfiltered history. |
-| `stats` | `--output` | yes | The filtered history whose message count is reported. |
-
-Exit codes: `0` on success, `1` for schema violations, invalid JSON, unreadable files or malformed history documents.
-
 ## Example
 
 ```
-$ cat roles.json
-{
-  "researcher": {"keywords": ["dataset", "analyze", "query"]},
-  "coder":      {"keywords": ["code", "function", "test"]},
-  "reviewer":   {"keywords": ["code", "structure"]}
-}
-
-$ cat history.json
-{
-  "messages": [
-    {"role": "researcher", "content": "analyze the dataset"},
-    {"role": "coder",      "content": "write a function for the dataset loader"},
-    {"role": "coder",      "content": "deploy the server"}
-  ]
-}
-
-$ context-gate validate --config roles.json
+$ context-gate validate --config tests/fixtures/roles.json
 Valid configuration
 
-$ context-gate filter --config roles.json --input history.json --output filtered.json
-filtered: 2/3 messages -> filtered.json
+$ context-gate validate --config bad_roles.json
+Role 'coder': Keywords list cannot be empty
+$ echo $?
+1
 
-$ cat filtered.json
-{
-  "messages": [
-    {"role": "researcher", "content": "analyze the dataset"},
-    {"role": "coder", "content": "write a function for the dataset loader"}
-  ]
-}
+$ context-gate filter --config tests/fixtures/roles.json \
+      --input tests/fixtures/history.json --output /tmp/filtered.json
+filtered: 2/3 messages -> /tmp/filtered.json
 
-$ context-gate stats --config roles.json --input history.json --output filtered.json
+$ context-gate stats --config tests/fixtures/roles.json \
+      --input tests/fixtures/history.json --output /tmp/filtered.json
 matched: 2, filtered: 2
 input messages: 3
 output messages: 2
@@ -117,27 +91,43 @@ reduction: 33.3%
 matched keywords by role:
   coder: function x1
   researcher: analyze x1, dataset x1
-
-$ printf '{"coder": {"keywords": []}}' > bad.json
-$ context-gate validate --config bad.json; echo "exit=$?"
-Role 'coder': Keywords list cannot be empty
-exit=1
 ```
+
+Data layout for the run above:
+
+```
+roles.json                      history.json                     /tmp/filtered.json
+{                               {                               {
+  "researcher": {                 "messages": [                   "messages": [
+    "keywords": [                  {"role": "researcher",           {"role": "researcher",
+      "dataset","analyze",          "content": "analyze the          "content": "analyze the
+      "query"]                       dataset"},                      dataset"},
+  },                                {"role": "coder",               {"role": "coder",
+  "coder": {                        "content": "write a             "content": "write a
+    "keywords": [                   function for the                function for the
+      "code","function","test"]      dataset loader"},              dataset loader"}
+  },                                {"role": "coder",           ]
+  "reviewer": {                     "content": "deploy the       }
+    "keywords": ["code",          "server"}
+    "structure"]                  ]
+  }                              }
+}
+```
+
+The third message is dropped because neither `code`, `function` nor `test` occurs in `deploy the server`.
 
 ## Limitations
 
-- **Matching is case-sensitive, despite the documentation.** `_keyword_pattern` lowercases and strips the *keyword* but compiles the pattern without `re.IGNORECASE`, and `matched_keywords` searches the content as-is. A message containing `"Dataset"` will not match the keyword `dataset`. The module docstring and the shipped README both claim case-insensitive matching; the code does not implement it.
-- Roles that are not declared in `roles.json` are dropped silently, with no warning or log line, because no keyword list exists for them.
-- Messages that are not objects, or whose `role`/`content` fields are missing or not strings, are dropped silently by `filter_messages`.
-- `stats` recomputes keyword hits from the input file and counts messages from the output file independently; it never checks that the output was actually produced by `filter`, so the reported numbers can disagree if the two files come from different runs.
-- `stats` requires `--config`, an argument that the original interface description did not list; it is needed for the per-role keyword breakdown.
-- The adapters are duck-typed over plain `{"role": ..., "content": ...}` dictionaries. Real LangGraph and AutoGen message objects are not mappings with string fields, so `filter_messages` would drop them; no conversion layer between framework message types and this fixture schema exists.
-- There is no token counting or compression: reduction is a ratio of message counts only.
-- Matching is whole-word with no stemming or lemmatization, so `function` does not match `functions`.
-- `validate_history` exists in the library but no CLI subcommand exposes it; `validate` only checks roles files.
-- `requirements.txt` contains a single comment line; all dependency metadata lives in `pyproject.toml`, which declares no runtime dependencies.
-- The package uses a `src/` layout (`src/context_gate/`), not the flat `context_gate/` directory shown in the project layout sketch.
-- No automatic role discovery or dynamic role generation: every role must be declared by hand.
+- Matching is lexical only. Synonyms, paraphrases and semantic relevance are invisible: `database` does not match the keyword `dataset`, and `functions` does not match `function` because matching is whole-word with no stemming or lemmatization.
+- Messages from roles that are not declared in `roles.json` are dropped silently, as are messages whose `role` or `content` is missing or not a string. Nothing is reported about what was discarded or why.
+- Metrics are message counts, not tokens. There is no token counting, compression or summarization anywhere in the package.
+- `stats` recomputes `matched` from the input file plus the roles config and takes `filtered` from the output file's message count; it never checks that the output file was actually produced by `filter` or that the two files correspond.
+- The `stats` subcommand requires `--config`, although the documented interface lists only `--input` and `--output`.
+- Schema validation is only exposed for roles files. There is no `validate` command for a history file; history documents are checked when they are loaded, and failures surface as `ConfigError` (message printed, exit code 1).
+- The adapters work on the simplified `{"role", "content"}` dictionaries. They do not convert real LangGraph or AutoGen message objects, and neither framework is imported, so adapter behaviour against current framework releases is unverified.
+- The JSON files under `tests/fixtures/` are not referenced by the test suite; the tests build their own temporary files instead.
+- The compiled keyword pattern cache is process-global and never evicted, so it grows with the number of distinct keywords used.
+- No automatic role discovery, no dynamic role generation, no support for frameworks other than LangGraph and AutoGen, and no runtime network access.
 
 ## Installation
 
@@ -156,7 +146,7 @@ pip install pytest .
 python -m pytest -q tests
 ```
 
-Result before publishing: `10 passed in 0.02s`
+Result before publishing: `12 passed in 0.02s`
 
 ## Verification
 
@@ -166,27 +156,37 @@ Result before publishing: `10 passed in 0.02s`
 | Clean-room re-test, no network | pass |
 | Fresh install following this README | pass |
 | Secret scan | clean |
-| Independent acceptance check | none available |
+| Independent acceptance check | pass |
 
-No independent acceptance check exists for this project. The tests were written by the same model that wrote the code, so passing them is weak evidence.
+```
+PASS  keyword 'database' in 'query the database': expected kept=True, got True
+PASS  keyword 'database' in 'Query The Database': expected kept=True, got True
+PASS  keyword 'database' in 'THE DATABASE IS DOWN': expected kept=True, got True
+PASS  keyword 'Database' in 'query the database': expected kept=True, got True
+PASS  keyword 'aws' in 'Deploy to AWS today': expected kept=True, got True
+PASS  keyword 'database' in 'the databases are fine': expected kept=False, got False
+PASS  keyword 'database' in 'DataBaseless claim': expected kept=False, got False
+PASS  keyword 'database' in 'nothing relevant here': expected kept=False, got False
+SCORE 8/8
+```
 
 ### Automated code review (another local model; a hint, not a proof)
 
 (Qwen3.6-35B-A3B-oQ8e-mtp; treat as a hint)
-VERDICT: CONCERNS
-- Case-insensitive matching claimed in README and `_keyword_pattern` docstring is not implemented; `re.compile` in `src/context_gate/gate.py` lacks the `re.IGNORECASE` flag.
-- `stats` CLI adds a `--config` argument not present in the original spec interface, though review notes justify it for per-role keyword metrics.
-- `requirements.txt` contains only a comment; all dependency management is correctly delegated to `pyproject.toml`, but the file is otherwise empty.
-- All 8 spec tests are accurately mapped to CLI behavior and assertions; no trivial or misaligned tests detected.
-- No network access or unsafe file operations; writes are strictly confined to specified paths or `tmp_path` in tests.
-- No evidence of copied code; module structure, typing, and logic appear original and consistent.
-- README claims "Messages from roles not defined in `roles.json` are dropped", which correctly matches the `_role_keywords` fallback behavior.
-- Adapter wrappers (`src/context_gate/adapters/langgraph.py`, `autogen.py`) correctly implement duck-typed interfaces without importing LangGraph/AutoGen at runtime.
+VERDICT: PASS
+- `src/context_gate/gate.py` and `src/context_gate/cli.py` correctly implement all 8 spec tests, including empty content filtering and undefined role dropping.
+- `tests/fixtures/` files are present but completely unused; tests generate temporary files via `tmp_path` instead.
+- `src/context_gate/cli.py` adds a `--config` flag to the `stats` command, deviating slightly from the Interface section but aligning with the Review notes.
+- `README.md` claims (whole-word/case-insensitive matching, message-count metrics, role dropping, no network/external calls) are fully supported by the implementation.
+- No network access or unsafe file writes; all I/O is strictly scoped to CLI-provided paths via `pathlib`.
+- Code structure and logic appear original, with no signs of copy-pasting or hidden dependencies.
+- `pyproject.toml` correctly configures the `context-gate` entry point and enforces the Python 3.11+ requirement.
+- Adapter wrappers in `src/context_gate/adapters/` are duck-typed as specified, avoiding hard imports of LangGraph/AutoGen at runtime.
 
 ## Provenance
 
 The code, tests and README prose were generated by AI models running locally
-(Qwen4-35B-A3B-oQ4e-mtp; review by Qwen3.6-35B-A3B-oQ8e-mtp). See BUILD_REPORT.md and SPEC.md.
+(Qwen4-35B-A3B-oQ4e-mtp, with fixes by gpt-oss-120b-MXFP4-Q4; review by Qwen3.6-35B-A3B-oQ8e-mtp). See BUILD_REPORT.md and SPEC.md.
 
 ## License
 

@@ -22,11 +22,12 @@ _WORD_CACHE: dict[str, re.Pattern[str]] = {}
 
 
 def _keyword_pattern(keyword: str) -> re.Pattern[str]:
-    """Compile (and cache) a case-insensitive whole-word pattern."""
+    """Compile (and cache) a case‑insensitive whole‑word pattern."""
     key = keyword.strip().lower()
     pattern = _WORD_CACHE.get(key)
     if pattern is None:
-        pattern = re.compile(r"\b" + re.escape(key) + r"\b")
+        # Use IGNORECASE to make matching case‑insensitive while still respecting word boundaries.
+        pattern = re.compile(r"\b" + re.escape(key) + r"\b", flags=re.IGNORECASE)
         _WORD_CACHE[key] = pattern
     return pattern
 
@@ -97,7 +98,7 @@ def compute_stats(
 ) -> dict[str, Any]:
     """Compare an input history with a filtered output history.
 
-    Returns message counts, reduction ratio and per-role matched keyword counts.
+    Returns message counts, reduction ratio and per‑role matched keyword counts.
     """
     input_messages = input_history.get("messages", []) if isinstance(input_history, Mapping) else []
     output_messages = (
